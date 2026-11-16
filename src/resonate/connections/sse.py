@@ -30,6 +30,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: The poll stream is quiet for as long as the server has nothing to deliver.
+#: aiohttp's default total timeout (300s) would drop that idle GET and, because
+#: ``TimeoutError`` is not an ``aiohttp.ClientError``, kill the listener.
+#: Connect stays bounded; the read does not.
+_SSE_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=None)
+
 #: URL scheme of the delivery addresses this source advertises. The server
 #: dispatches on it to pick SSE long-polling as the delivery mechanism.
 SCHEME = "poll"
@@ -170,6 +176,8 @@ class SSEConnection:
         self._session: aiohttp.ClientSession | None = None
         self._sse_handle: asyncio.Task[None] | None = None
         self._running: bool = False
+        #: Set when the listener stops on an error it will not reconnect.
+        self.listener_lost: asyncio.Event = asyncio.Event()
         # True only after :meth:`stop` is called, so :meth:`_ensure_session`
         # can tell "not yet started" from "explicitly stopped" and refuse to
         # open a fresh session after shutdown.
@@ -220,8 +228,9 @@ class SSEConnection:
                 msg = "source has been stopped"
                 raise RuntimeError(msg)
             # The listener holds a single long-lived GET; the default
-            # connector is plenty.
-            self._session = aiohttp.ClientSession()
+            # connector is plenty. The timeout is the listener's, not the
+            # request session's: ordinary HTTP sends keep aiohttp's defaults.
+            self._session = aiohttp.ClientSession(timeout=_SSE_TIMEOUT)
         return self._session
 
     def _auth_headers(self, headers: dict[str, str]) -> dict[str, str]:
@@ -231,6 +240,17 @@ class SSEConnection:
         return headers
 
     async def _sse_loop(self) -> None:
+        """Reconnect recoverable drops. Surface a failure that will not recover."""
+        try:
+            await self._listen()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if self._running:
+                self.listener_lost.set()
+            raise
+
+    async def _listen(self) -> None:
         """Connect to the SSE endpoint, reconnecting with exponential backoff."""
         url = f"{self._url}/poll/{self._group}/{self._pid}"
         headers = self._auth_headers({"Accept": "text/event-stream"})
@@ -257,7 +277,12 @@ class SSEConnection:
                         await self._read_stream(resp)
                 except asyncio.CancelledError:
                     raise
-                except aiohttp.ClientError as exc:
+                except (TimeoutError, aiohttp.ClientError, ConnectionError) as exc:
+                    # ``stop`` cancels this task. aiohttp can turn that
+                    # cancellation into ``TimeoutError``, which must not open
+                    # another connection on the way down.
+                    if not self._running or _cancellation_requested():
+                        raise asyncio.CancelledError from exc
                     delay = self._backoff.delay(attempt)
                     logger.warning(
                         "SSE connection failed, retrying (backoff=%ss): %s",
@@ -287,6 +312,12 @@ class SSEConnection:
                 logger.debug("sse_connection sse_recv: %s", data)
                 for cb in list(self._subscribers):
                     cb(data)
+
+
+def _cancellation_requested() -> bool:
+    """Return whether this task still has a pending cancellation."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 def _strip_data_prefix(line: str) -> str | None:

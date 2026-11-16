@@ -16,7 +16,7 @@ server. Two pieces were trapped inside the IO:
 from __future__ import annotations
 
 import asyncio
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import aiohttp
 import pytest
@@ -244,6 +244,198 @@ async def test_sse_reconnect_uses_the_injected_backoff_and_sleeper() -> None:
     await src.stop()
 
     assert sleeper.delays[:4] == [0.5, 1.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_sse_listener_session_leaves_the_read_unbounded() -> None:
+    """An idle poll stream must not inherit aiohttp's 300s total timeout."""
+    src = SSEConnection("http://localhost:8001")
+    session = src._ensure_session()
+    try:
+        timeout = session.timeout
+        assert timeout.total is None
+        assert timeout.sock_connect == 10
+        assert timeout.sock_read is None
+    finally:
+        await src.stop()
+    assert src._session is None
+
+
+@pytest.mark.asyncio
+async def test_sse_timeout_reconnects_on_one_task_with_a_capped_backoff() -> None:
+    """A read timeout is a dropped poll, not a dead listener.
+
+    The delay caps at the policy maximum and the original listener task is
+    the one that reconnects.
+    """
+    sleeper = RecordingSleeper()
+    src = SSEConnection(
+        "http://localhost:8001",
+        backoff=ExponentialBackoff(initial=0.5, factor=2.0, max_delay=4.0),
+        sleeper=sleeper,
+    )
+
+    class _TimingOut:
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise TimeoutError
+
+        async def close(self) -> None: ...
+
+    src._session = cast("Any", _TimingOut())
+    await src.start()
+    listener = src._sse_handle
+    try:
+        for _ in range(200):
+            await asyncio.sleep(0)
+            if len(sleeper.delays) >= 6:
+                break
+        assert src._sse_handle is listener
+        assert sleeper.delays[:6] == [0.5, 1.0, 2.0, 4.0, 4.0, 4.0]
+    finally:
+        src._session = None
+        await src.stop()
+
+
+@pytest.mark.asyncio
+async def test_sse_connection_reset_reconnects() -> None:
+    """A reset socket is recoverable and uses the same listener task."""
+    sleeper = RecordingSleeper()
+    src = SSEConnection(
+        "http://localhost:8001",
+        backoff=NoBackoff(),
+        sleeper=sleeper,
+    )
+    received: list[str] = []
+    src.recv(received.append)
+    calls = {"n": 0}
+
+    class _Content:
+        async def iter_any(self):  # noqa: ANN202
+            yield b"data: again\n\n"
+            await asyncio.Event().wait()
+
+    class _Held:
+        status = 200
+        content = _Content()
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None: ...
+
+    class _ResetOnce:
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionResetError
+            return _Held()
+
+        async def close(self) -> None: ...
+
+    src._session = cast("Any", _ResetOnce())
+    await src.start()
+    listener = src._sse_handle
+    try:
+        for _ in range(200):
+            await asyncio.sleep(0)
+            if received:
+                break
+        assert received == ["again"]
+        assert src._sse_handle is listener
+        assert sleeper.delays == [0.0]
+    finally:
+        src._session = None
+        await src.stop()
+
+
+@pytest.mark.asyncio
+async def test_sse_stop_does_not_reconnect_when_cancel_surfaces_as_timeout() -> None:
+    """Cancellation of a blocked read can surface as TimeoutError.
+
+    Shutdown must close the session and must not start another connection.
+    """
+    sleeper = RecordingSleeper()
+    src = SSEConnection(
+        "http://localhost:8001",
+        backoff=ExponentialBackoff(initial=30.0, factor=2.0, max_delay=60.0),
+        sleeper=sleeper,
+    )
+    started = asyncio.Event()
+
+    class _Stream:
+        def __aiter__(self) -> _Stream:
+            return self
+
+        async def __anext__(self) -> bytes:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                raise TimeoutError from exc
+            raise StopAsyncIteration
+
+    class _Content:
+        def iter_any(self) -> _Stream:
+            return _Stream()
+
+    class _Open:
+        status = 200
+        content = _Content()
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None: ...
+
+    class _Session:
+        def get(self, *_args: object, **_kwargs: object) -> _Open:
+            return _Open()
+
+        async def close(self) -> None: ...
+
+    src._session = cast("Any", _Session())
+    await src.start()
+    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(src.stop(), timeout=1)
+    assert sleeper.delays == []
+    assert src._session is None
+    assert src._sse_handle is None
+
+
+@pytest.mark.asyncio
+async def test_http_session_keeps_the_ordinary_request_timeout() -> None:
+    """SSE's long-poll timeout must not leak into request/response sends."""
+    net = HttpConnection("http://localhost:8001")
+    session = net._ensure_session()
+    baseline = aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(limit=net._conn_limit)
+    )
+    try:
+        assert session.timeout == baseline.timeout
+    finally:
+        await baseline.close()
+        await net.stop()
+
+
+@pytest.mark.asyncio
+async def test_unrecoverable_sse_error_marks_the_listener_lost() -> None:
+    """A programming failure ends the listener instead of reconnecting forever."""
+    src = SSEConnection("http://localhost:8001", backoff=NoBackoff(), sleeper=RecordingSleeper())
+
+    class _Boom:
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError
+
+        async def close(self) -> None: ...
+
+    src._session = cast("Any", _Boom())
+    await src.start()
+    try:
+        await asyncio.wait_for(src.listener_lost.wait(), timeout=1)
+    finally:
+        src._session = None
+        with pytest.raises(RuntimeError):
+            await src.stop()
 
 
 @pytest.mark.asyncio

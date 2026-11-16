@@ -304,6 +304,11 @@ class Resonate:
         # The primary source: the one whose unicast address is advertised when
         # registering listeners. ``None`` when this is a send-only client.
         source = srcs[0] if srcs else None
+        self._listener_lost_events = [
+            src.listener_lost
+            for src in srcs
+            if isinstance(src, SSEConnection)
+        ]
 
         transport = Transport(net, srcs, observer)
         codec = Codec(encryptor if encryptor is not None else NoopEncryptor())
@@ -840,6 +845,23 @@ class Resonate:
             },
         )
         return ResonateSchedule(id, self.schedules)
+
+    async def listener_failure(self) -> None:
+        """Wait until a poll listener stops while this client is still running.
+
+        Recoverable drops stay inside the listener. This returns only when
+        that listener has given up. A client with no poll source waits forever.
+        """
+        if not self._listener_lost_events:
+            await asyncio.get_running_loop().create_future()
+        pending = [
+            asyncio.create_task(event.wait()) for event in self._listener_lost_events
+        ]
+        try:
+            await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in pending:
+                task.cancel()
 
     async def stop(self) -> None:
         """Tear down background jobs and every connection. Idempotent.
