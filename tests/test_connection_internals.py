@@ -20,9 +20,11 @@ from typing import Any, Self, cast
 
 import aiohttp
 import pytest
+from aiohttp import web
 
 from resonate.connections.http import HttpConnection
 from resonate.connections.sse import SSEConnection, SseFramer, _strip_data_prefix
+from resonate.resonate import Resonate
 from resonate.retry import Backoff, ExponentialBackoff, NoBackoff
 from resonate.testing import RecordingSleeper
 
@@ -433,9 +435,52 @@ async def test_unrecoverable_sse_error_marks_the_listener_lost() -> None:
     try:
         await asyncio.wait_for(src.listener_lost.wait(), timeout=1)
     finally:
-        src._session = None
-        with pytest.raises(RuntimeError):
-            await src.stop()
+        await src.stop()
+    assert src._session is None
+
+
+@pytest.mark.asyncio
+async def test_stop_finishes_after_the_listener_was_lost(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A lost listener must not keep ``Resonate.stop`` from closing the rest."""
+
+    async def poll(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(b"data: {}\n\n")
+        await asyncio.sleep(5)
+        return response
+
+    def broken(_message: str) -> None:
+        msg = "reconnecting cannot help"
+        raise ValueError(msg)
+
+    app = web.Application()
+    app.router.add_get("/poll/{group}/{pid}", poll)
+    server = web.AppRunner(app, shutdown_timeout=0)
+    await server.setup()
+    try:
+        await web.TCPSite(server, "127.0.0.1", 0).start()
+        client = Resonate(url=f"http://127.0.0.1:{server.addresses[0][1]}")
+        [listener] = [c for c in client._connections if isinstance(c, SSEConnection)]
+        network = next(c for c in client._connections if isinstance(c, HttpConnection))
+        network._ensure_session()
+        listener.recv(broken)
+        await asyncio.wait_for(client.listener_failure(), timeout=5)
+        listening = listener._session
+        assert listening is not None
+
+        await asyncio.wait_for(client.stop(), timeout=5)
+
+        assert listening.closed
+        assert listener._session is None
+        assert listener._sse_handle is None
+        assert network._session is None
+        assert not client._runtime.bg_tasks
+        assert "reconnecting cannot help" in caplog.text
+    finally:
+        await server.cleanup()
 
 
 @pytest.mark.asyncio

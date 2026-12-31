@@ -202,7 +202,10 @@ class SSEConnection:
         self._sse_handle = None
         if handle is not None:
             handle.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            # A listener that already failed was reported by ``_sse_loop``. Raising
+            # its error again here would leave the session, and every connection
+            # after this one, open.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await handle
         if self._session is not None:
             await self._session.close()
@@ -246,6 +249,7 @@ class SSEConnection:
         except asyncio.CancelledError:
             raise
         except Exception:
+            logger.exception("SSE listener failed and will not reconnect")
             if self._running:
                 self.listener_lost.set()
             raise
